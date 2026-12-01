@@ -1,0 +1,67 @@
+# syntax=docker/dockerfile:1
+#
+# MoodQueue for Spotify - container image
+#
+# A Chrome extension runs inside the user's browser, so a container cannot "run" it. What this image does:
+#   1. TEST    runs the full automated test suite (syntax, mood engine, agent against mocked Spotify and Last.fm APIs).
+#              If any test fails, the image does not build.
+#   2. PACKAGE zips only the files the browser needs into moodqueue-extension.zip.
+#   3. SERVE   a tiny nginx site: a download page for the zip, plus the unpacked extension folder.
+#
+# Build (run from the folder that contains this Dockerfile and manifest.json):
+#   docker build -t moodqueue .
+# Run:
+#   docker run --rm -p 8080:80 moodqueue
+# Then open http://localhost:8080, download the zip, unzip it, and in Chrome go to
+# chrome://extensions -> Developer mode -> Load unpacked.
+#
+# Run only the tests:
+#   docker build --target test -t moodqueue-test . && docker run --rm moodqueue-test
+
+# ---- 1. TEST ----------------------------------------------------------------------------------
+FROM node:22-alpine AS test
+WORKDIR /app
+COPY . .
+RUN npm test
+# `docker run moodqueue-test` (built with --target test) re-runs the suite.
+CMD ["npm", "test"]
+
+# ---- 2. PACKAGE -------------------------------------------------------------------------------
+FROM alpine:3.20 AS package
+RUN apk add --no-cache zip
+WORKDIR /src
+COPY --from=test /app ./moodqueue
+# Ship only what Chrome needs: no tests, no Docker files, no package.json.
+RUN cd /src && zip -qr /moodqueue-extension.zip moodqueue \
+      -x 'moodqueue/tests/*' 'moodqueue/package.json' 'moodqueue/Dockerfile' 'moodqueue/.dockerignore' 'moodqueue/node_modules/*' \
+ && mkdir /extension && cd /extension && unzip -q /moodqueue-extension.zip
+
+# ---- 3. SERVE ---------------------------------------------------------------------------------
+FROM nginx:1.27-alpine AS serve
+COPY --from=package /moodqueue-extension.zip /usr/share/nginx/html/moodqueue-extension.zip
+COPY --from=package /extension/moodqueue /usr/share/nginx/html/extension
+COPY <<'EOF' /usr/share/nginx/html/index.html
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MoodQueue for Spotify</title>
+<style>
+ body{font:16px/1.55 system-ui,sans-serif;max-width:640px;margin:48px auto;padding:0 20px;color:#14171c;background:#f6f7f9}
+ h1{margin:0 0 4px} a.btn{display:inline-block;background:#16a34a;color:#fff;padding:10px 18px;border-radius:10px;text-decoration:none;font-weight:600}
+ code{background:#e9ecf1;padding:2px 6px;border-radius:6px} li{margin:6px 0}
+ @media(prefers-color-scheme:dark){body{background:#0f1115;color:#eef1f6}code{background:#1f232c}}
+</style></head><body>
+<h1>MoodQueue for Spotify</h1>
+<p>Tell it your mood. It builds a Spotify queue from the artists you follow and play, and learns from every skip and like.</p>
+<p><a class="btn" href="moodqueue-extension.zip">Download the extension (.zip)</a></p>
+<h3>Install in 3 steps</h3>
+<ol>
+ <li>Unzip the download.</li>
+ <li>Open <code>chrome://extensions</code> and turn on <b>Developer mode</b>.</li>
+ <li>Click <b>Load unpacked</b> and choose the unzipped <code>moodqueue</code> folder.</li>
+</ol>
+<p>Then follow <a href="extension/README.md">README.md</a> for setup. Free Spotify account? Choose the Last.fm data source in Settings (no Spotify app or Premium needed). Premium owners can connect a Spotify developer app instead.</p>
+</body></html>
+EOF
+RUN printf 'server {\n  listen 80;\n  root /usr/share/nginx/html;\n  index index.html;\n  location = /moodqueue-extension.zip { add_header Content-Disposition "attachment"; }\n  location ~ \\.md$ { default_type text/plain; charset utf-8; }\n  add_header X-Content-Type-Options nosniff;\n}\n' > /etc/nginx/conf.d/default.conf
+EXPOSE 80
+HEALTHCHECK --interval=30s --timeout=3s CMD wget -qO- http://127.0.0.1/ >/dev/null || exit 1
